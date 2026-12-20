@@ -30,19 +30,70 @@ HEADERS = {
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
-def fetch_messages(timeout: float = 10.0) -> list[dict[str, Any]]:
-    """Fetch all current service messages from the MVG API."""
-    resp = requests.get(MESSAGES_URL, headers=HEADERS, timeout=timeout)
-    resp.raise_for_status()
-    data = resp.json()
+class MvgTransientError(RuntimeError):
+    """Raised when the MVG API is transiently unreachable after retries."""
 
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for key in ("messages", "results", "data"):
-            if isinstance(data.get(key), list):
-                return data[key]
-    raise ValueError(f"Unexpected response shape from MVG API: {type(data)}")
+
+def fetch_messages(
+    timeout: float = 10.0,
+    *,
+    max_retries: int = 3,
+    backoff_seconds: float = 2.0,
+    session: requests.Session | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Fetch all current service messages from the MVG API.
+
+    Retries transient network errors, 429, and 5xx responses with exponential
+    backoff. Raises MvgTransientError if all attempts fail transiently, or
+    RuntimeError/ValueError immediately on non-transient 4xx or schema errors.
+    """
+    requester = session if session is not None else requests
+    last_error: Exception | None = None
+
+    for attempt in range(max_retries):
+        try:
+            resp = requester.get(MESSAGES_URL, headers=HEADERS, timeout=timeout)
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt + 1 < max_retries:
+                time.sleep(backoff_seconds * (2**attempt))
+                continue
+            raise MvgTransientError(str(exc)) from exc
+
+        if resp.status_code == 429 or resp.status_code >= 500:
+            last_error = MvgTransientError(
+                f"MVG API returned {resp.status_code}: {resp.text[:300]}"
+            )
+            if attempt + 1 < max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                try:
+                    delay = (
+                        float(retry_after)
+                        if retry_after is not None
+                        else backoff_seconds * (2**attempt)
+                    )
+                except ValueError:
+                    delay = backoff_seconds * (2**attempt)
+                time.sleep(min(max(delay, 0.0), 15.0))
+                continue
+            raise last_error
+
+        if resp.status_code >= 400:
+            raise RuntimeError(
+                f"MVG API returned {resp.status_code}: {resp.text[:300]}"
+            )
+
+        data = resp.json()
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for key in ("messages", "results", "data"):
+                if isinstance(data.get(key), list):
+                    return data[key]
+        raise ValueError(f"Unexpected response shape from MVG API: {type(data)}")
+
+    raise MvgTransientError(str(last_error) if last_error else "MVG fetch failed")
 
 
 def _line_labels(message: dict[str, Any]) -> list[str]:

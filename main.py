@@ -45,6 +45,7 @@ from discord_notify import (
 )
 from html_utils import html_to_discord_text
 from mvg_client import (
+    MvgTransientError,
     deduplicate_messages,
     fetch_messages,
     filter_by_line,
@@ -221,6 +222,19 @@ def main() -> int:
 
     try:
         all_messages = fetch_messages()
+    except MvgTransientError as exc:
+        msg = " ".join(str(exc).splitlines())
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(
+                f"::warning title=MVG API transiently unreachable::"
+                f"Skipping sync after retries: {msg}"
+            )
+        else:
+            print(
+                f"Warning: MVG API transiently unreachable, skipping sync: {msg}",
+                file=sys.stderr,
+            )
+        return 0
     except Exception as exc:  # noqa: BLE001
         print(f"Error fetching MVG messages: {exc}", file=sys.stderr)
         return 1

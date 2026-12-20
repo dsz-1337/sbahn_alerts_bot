@@ -7,12 +7,21 @@ Run with:
 
 from __future__ import annotations
 
+import os
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+
+import requests
 
 from discord_notify import build_embed, embeds_equal, extract_alert_key
-from main import build_desired_embeds, reconcile_channel
-from mvg_client import alert_key, deduplicate_messages, is_expired
+from main import build_desired_embeds, main, reconcile_channel
+from mvg_client import (
+    MvgTransientError,
+    alert_key,
+    deduplicate_messages,
+    fetch_messages,
+    is_expired,
+)
 from segments import Severity, classify, find_stations
 
 
@@ -91,6 +100,41 @@ class TestMvgClient(unittest.TestCase):
         self.assertEqual(key, alert_key(rec_a, "S3"))
         self.assertEqual(merged["description"], "Längere Beschreibung")
         self.assertEqual(merged["validFrom"], 1791550800000)
+
+    def test_fetch_messages_retries_and_succeeds(self) -> None:
+        ok_resp = MagicMock(status_code=200)
+        ok_resp.json.return_value = [{"title": "OK"}]
+
+        err_503 = MagicMock(status_code=503, text="Service Unavailable", headers={})
+
+        session = MagicMock()
+        session.get.side_effect = [
+            requests.ConnectionError("Network is unreachable"),
+            err_503,
+            ok_resp,
+        ]
+
+        result = fetch_messages(max_retries=3, backoff_seconds=0.0, session=session)
+        self.assertEqual(result, [{"title": "OK"}])
+        self.assertEqual(session.get.call_count, 3)
+
+    def test_fetch_messages_raises_transient_after_exhausting_retries(self) -> None:
+        session = MagicMock()
+        session.get.side_effect = requests.ConnectionError("Network is unreachable")
+
+        with self.assertRaises(MvgTransientError):
+            fetch_messages(max_retries=3, backoff_seconds=0.0, session=session)
+        self.assertEqual(session.get.call_count, 3)
+
+    def test_fetch_messages_does_not_retry_404(self) -> None:
+        resp_404 = MagicMock(status_code=404, text="Not Found", headers={})
+        session = MagicMock()
+        session.get.return_value = resp_404
+
+        with self.assertRaises(RuntimeError) as ctx:
+            fetch_messages(max_retries=3, backoff_seconds=0.0, session=session)
+        self.assertNotIsInstance(ctx.exception, MvgTransientError)
+        self.assertEqual(session.get.call_count, 1)
 
 
 class TestReconcile(unittest.TestCase):
@@ -224,6 +268,24 @@ class TestReconcile(unittest.TestCase):
         self.assertEqual(len(desired), 1)
         self.assertEqual(expired, 1)
         self.assertEqual(collapsed, 1)
+
+    def test_main_soft_skips_on_transient_mvg_error(self) -> None:
+        env = {"DISCORD_BOT_TOKEN": "tok", "DISCORD_CHANNEL_ID": "123"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch("main.fetch_messages", side_effect=MvgTransientError("unreachable")), \
+             patch("main.DiscordBotClient") as mock_client:
+            exit_code = main()
+        self.assertEqual(exit_code, 0)
+        mock_client.assert_not_called()
+
+    def test_main_fails_on_non_transient_mvg_error(self) -> None:
+        env = {"DISCORD_BOT_TOKEN": "tok", "DISCORD_CHANNEL_ID": "123"}
+        with patch.dict(os.environ, env, clear=False), \
+             patch("main.fetch_messages", side_effect=ValueError("bad schema")), \
+             patch("main.DiscordBotClient") as mock_client:
+            exit_code = main()
+        self.assertEqual(exit_code, 1)
+        mock_client.assert_not_called()
 
 
 if __name__ == "__main__":
